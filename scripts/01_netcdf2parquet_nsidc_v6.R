@@ -30,6 +30,8 @@ dataset <- "nsidc_cdr_v6"
 datatype <- "cdr_seaice_conc"
 years <- 2004:2025
 
+check_date <- as.POSIXct("2025-05-15 00:00:00", tz = "UTC")
+
 # Use Northern Hemisphere daily files for the Alaska target grid.
 input_dir <- paste0("P:/environ/01_source/", dataset) # mounted bucket location
 output_root <- paste0("P:/environ/02_parquet/", dataset) # parquet output root
@@ -392,3 +394,64 @@ for (yr in years) {
 }
 
 message("Finished processing all requested years.")
+
+# -------------------------
+# Check one date in Parquet
+# -------------------------
+
+
+check_year <- lubridate::year(check_date)
+
+check_path <- file.path(
+  env_dir, paste0(dataset, "_", check_year, ".parquet")
+)
+
+if (!file.exists(check_path)) {
+  stop("Annual Parquet file not found: ", check_path)
+}
+
+check_rows <- arrow::open_dataset(check_path, format = "parquet") |>
+  dplyr::filter(timestamp == check_date) |>
+  dplyr::select(dataset, cell_id, x, y, value) |>
+  dplyr::collect()
+
+if (nrow(check_rows) == 0L) {
+  stop("No rows found for check_date: ", format(check_date, tz = "UTC"))
+}
+
+if (anyNA(check_rows$cell_id) ||
+    anyDuplicated(check_rows$cell_id) ||
+    any(check_rows$cell_id < 1 |
+        check_rows$cell_id > terra::ncell(target_raster) |
+        check_rows$cell_id != floor(check_rows$cell_id))) {
+  stop("Invalid or duplicate cell IDs.")
+}
+
+if (anyNA(check_rows$dataset) || any(check_rows$dataset != dataset)) {
+  stop("Unexpected dataset in selected rows.")
+}
+
+expected_xy <- terra::xyFromCell(target_raster, check_rows$cell_id)
+if (any(!is.finite(check_rows$x)) || any(!is.finite(check_rows$y)) ||
+    any(abs(check_rows$x - expected_xy[, 1]) > 0.001) ||
+    any(abs(check_rows$y - expected_xy[, 2]) > 0.001)) {
+  stop("Parquet coordinates do not match the target grid.")
+}
+
+if (any(!is.finite(check_rows$value)) ||
+    any(check_rows$value < -1e-6 | check_rows$value > 1 + 1e-6)) {
+  stop("Selected concentrations contain invalid values.")
+}
+
+check_values <- rep(NA_real_, terra::ncell(target_raster))
+check_values[check_rows$cell_id] <- check_rows$value
+check_raster <- terra::setValues(terra::rast(target_raster), check_values)
+
+message("Rows plotted: ", nrow(check_rows))
+message("Concentration range: ", paste(range(check_rows$value), collapse = " to "))
+
+terra::plot(
+  check_raster,
+  range = c(0, 1),
+  main = paste("Parquet concentration:", format(check_date, tz = "UTC"))
+)
